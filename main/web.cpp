@@ -243,6 +243,6 @@ void web_config_start(void) {
     start_web_server(&portal);
 }
 
-void captive_portal_start(void) {
-    start_captive_portal(&portal, "FreeHouse-CH4");
+void captive_portal_start(const char *sta_ssid) {
+    start_captive_portal(&portal, "FreeHouse-CH4", sta_ssid);
 }

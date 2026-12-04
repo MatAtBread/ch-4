@@ -64,11 +64,14 @@ static EventGroupHandle_t wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
 
-// Time-based retry: keep trying for 5 minutes before falling back to captive portal.
-// This also ensures post-boot reconnection keeps working after a transient outage —
-// the timer resets on each successful IP acquisition.
+// At boot, keep trying for 5 minutes before falling back to the captive portal.
+// Once connected, retry indefinitely: the fallback only applies at boot, as nothing
+// waits on WIFI_FAIL_BIT afterwards.
 static int64_t wifi_fail_start_us = 0;
 #define WIFI_RETRY_TIMEOUT_US (5LL * 60 * 1000 * 1000)
+
+static esp_event_handler_instance_t wifi_handler_inst;
+static esp_event_handler_instance_t ip_handler_inst;
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
@@ -76,7 +79,8 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         int64_t now = esp_timer_get_time();
         if (wifi_fail_start_us == 0) wifi_fail_start_us = now;
-        if (now - wifi_fail_start_us < WIFI_RETRY_TIMEOUT_US) {
+        bool was_connected = (xEventGroupGetBits(wifi_event_group) & WIFI_CONNECTED_BIT) != 0;
+        if (was_connected || now - wifi_fail_start_us < WIFI_RETRY_TIMEOUT_US) {
             esp_wifi_connect();
             ESP_LOGI(TAG, "retry to connect to the AP");
         } else {
@@ -119,8 +123,8 @@ static bool connect_sta(ch4_config_t *cfg) {
     wifi_init_config_t wifi_init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(dev_wifi_init(&wifi_init));
 
-    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL);
-    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL);
+    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &wifi_handler_inst);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, &ip_handler_inst);
 
     wifi_config_t wifi_config = {
         .sta = {
@@ -161,7 +165,7 @@ void app_main(void) {
         ESP_ERROR_CHECK(esp_netif_init());
         ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-        captive_portal_start();
+        captive_portal_start(NULL);
 
     } else {
         ESP_LOGI(TAG, "Config loaded. Connecting to %s", cfg.ssid);
@@ -174,11 +178,15 @@ void app_main(void) {
         } else {
             ESP_LOGW(TAG, "STA connection failed, falling back to Captive Portal");
             blink_delay = 125;
-            // Teardown STA and boot soft AP
+            // Teardown STA and boot soft AP. Unregister our STA handlers first: the
+            // portal's scans briefly enable STA, and STA_START would trigger connects.
+            esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler_inst);
+            esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler_inst);
             esp_wifi_stop();
             esp_wifi_deinit();
 
-            captive_portal_start();
+            // Watch for the configured AP returning, and restart to reconnect when it does
+            captive_portal_start(cfg.ssid);
         }
     }
 
