@@ -59,8 +59,8 @@ static sta_state_t sta_state = STA_DOWN;
 static int64_t sta_state_since_us;
 static int64_t next_connect_us;
 static int64_t retry_delay_us = WIFI_RETRY_MIN_US;
-static uint8_t last_reason;
-static int8_t last_rssi;
+static wifi_error_t first_error;   // Both since the broker last answered
+static wifi_error_t last_error;
 static bool mqtt_up;
 static int64_t mqtt_up_since_us;
 static int64_t last_ack_us;
@@ -108,8 +108,8 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         if (retry_delay_us > WIFI_RETRY_MAX_US) retry_delay_us = WIFI_RETRY_MAX_US;
         // ASSOC_LEAVE is our own doing, and would hide the real reason
         if (e->reason != WIFI_REASON_ASSOC_LEAVE) {
-            last_reason = e->reason;
-            last_rssi = e->rssi;
+            last_error = (wifi_error_t){ .reason = e->reason, .rssi = e->rssi };
+            if (!first_error.rssi) first_error = last_error;
         }
         portEXIT_CRITICAL(&lock);
     }
@@ -120,6 +120,7 @@ void supervisor_probe_ack(void) {
     portENTER_CRITICAL(&lock);
     last_ack_us = now;
     ack_count++;
+    first_error = last_error = (wifi_error_t){0};
     portEXIT_CRITICAL(&lock);
 }
 
@@ -161,8 +162,8 @@ static void check_managed(void) {
                       : sta_state == STA_NO_IP ? FAULT_NO_IP
                       : !mqtt_up ? FAULT_MQTT_DISCONNECTED
                       : FAULT_MQTT_NO_REPLY;
-    uint8_t reason = last_reason;
-    int8_t rssi = last_rssi;
+    wifi_error_t first = first_error;
+    wifi_error_t last = kind == FAULT_NO_WIFI ? last_error : (wifi_error_t){0};
     portEXIT_CRITICAL(&lock);
 
     if (start) {
@@ -170,7 +171,7 @@ static void check_managed(void) {
         ESP_LOGE(TAG, "The MQTT broker isn't answering (fault %d): boiler paused", kind);
     }
     // No effect if it's already logged
-    if (log) fault_log_open(kind, kind == FAULT_NO_WIFI ? reason : 0, kind == FAULT_NO_WIFI ? rssi : 0);
+    if (log) fault_log_open(kind, first, last);
     if (end) {
         fault_log_close();
         relays_set_fault(false);

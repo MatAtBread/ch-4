@@ -19,11 +19,16 @@ typedef enum {
 } fault_kind_t;
 
 typedef struct {
+    uint8_t reason;         // wifi_err_reason_t, which can be 0
+    int8_t  rssi;           // At the time of the error, -128 if unknown, or 0 if there was no error
+} wifi_error_t;
+
+typedef struct {
     int64_t start_s;        // See fault_log_now_s()
     int64_t end_s;          // 0 while the fault is still active
     uint8_t kind;           // fault_kind_t
-    uint8_t wifi_reason;    // Last WiFi disconnect reason (wifi_err_reason_t), 0 if none
-    int8_t  wifi_rssi;      // RSSI at that disconnect
+    wifi_error_t wifi_first;// The error that started it, as retrying soon hides the cause
+    wifi_error_t wifi_last; // The latest error when the fault was logged, for FAULT_NO_WIFI
     uint8_t reset_reason;   // esp_reset_reason_t, for FAULT_RESET
     uint16_t radio_restarts;
     uint16_t power_downs;
@@ -39,7 +44,7 @@ void fault_log_init(void);
 int64_t fault_log_now_s(void);
 
 // Start a fault, unless one is already open (including from before a restart)
-void fault_log_open(fault_kind_t kind, uint8_t wifi_reason, int8_t wifi_rssi);
+void fault_log_open(fault_kind_t kind, wifi_error_t wifi_first, wifi_error_t wifi_last);
 
 // End the open fault, if any
 void fault_log_close(void);

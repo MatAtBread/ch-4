@@ -94,15 +94,15 @@ void fault_log_init(void) {
     rtc_log.crc = log_crc();
 }
 
-void fault_log_open(fault_kind_t kind, uint8_t wifi_reason, int8_t wifi_rssi) {
+void fault_log_open(fault_kind_t kind, wifi_error_t wifi_first, wifi_error_t wifi_last) {
     int64_t now = fault_log_now_s();
     portENTER_CRITICAL(&lock);
     if (!open_entry()) {
         fault_entry_t *e = add_entry();
         e->kind = kind;
         e->start_s = now;
-        e->wifi_reason = wifi_reason;
-        e->wifi_rssi = wifi_rssi;
+        e->wifi_first = wifi_first;
+        e->wifi_last = wifi_last;
         rtc_log.crc = log_crc();
     }
     portEXIT_CRITICAL(&lock);

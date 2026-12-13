@@ -60,6 +60,14 @@ static const char *wifiReason(uint8_t reason) {
     }
 }
 
+static std::string wifiError(const wifi_error_t &e) {
+    const char *reason = wifiReason(e.reason);
+    std::string s = reason ? std::string(reason) + ", " : "";
+    s += "reason " + std::to_string(e.reason);
+    if (e.rssi != -128) s += ", " + std::to_string(e.rssi) + " dBm";
+    return s;
+}
+
 static const char *resetReason(uint8_t reason) {
     switch (reason) {
         case ESP_RST_PANIC: return "crash";
@@ -111,12 +119,8 @@ static void faultLogHtml(std::stringstream &html) {
                 case FAULT_RESET: html << "Unexpected restart: " << resetReason(f.reset_reason); break;
                 default: html << "Unknown"; break;
             }
-            if (f.wifi_reason) {
-                const char *reason = wifiReason(f.wifi_reason);
-                html << " (";
-                if (reason) html << reason << ", ";
-                html << "reason " << std::to_string(f.wifi_reason) << ", " << std::to_string(f.wifi_rssi) << " dBm)";
-            }
+            if (f.wifi_first.rssi) html << "<br>First WiFi error: " << wifiError(f.wifi_first);
+            if (f.wifi_last.rssi && f.wifi_last.reason != f.wifi_first.reason) html << "<br>Then: " << wifiError(f.wifi_last);
             html << "</td><td>";
             if (f.kind != FAULT_RESET) html << (f.end_s ? duration(f.end_s - f.start_s) : "Ongoing");
             html << "</td><td>";
