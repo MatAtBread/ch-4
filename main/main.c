@@ -31,10 +31,6 @@
 #include "mqtt.h"
 #include "web.h"
 
-#ifdef CONFIG_BLINK_LED_STRIP
-#include "led_strip.h"
-#endif
-
 const char *TAG = "CH-4";
 
 /* ── LED ────────────────────────────────────────────────────────────────── */
