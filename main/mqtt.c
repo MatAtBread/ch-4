@@ -2,6 +2,7 @@
 #include "config.h"
 #include "relays.h"
 #include "ota_http.h"
+#include "supervisor.h"
 #include "esp_log.h"
 #include "mqtt_client.h"
 #include "cJSON.h"
@@ -14,11 +15,21 @@
 #include "freertos/semphr.h"
 
 extern const char *TAG;
-extern int blink_delay;
 
 static esp_mqtt_client_handle_t mqtt_client = NULL;
 static char device_topic_base[64] = {0};
 static SemaphoreHandle_t publish_mutex = NULL;
+
+bool mqtt_is_started(void) {
+    return mqtt_client != NULL;
+}
+
+void mqtt_probe(void) {
+    if (!mqtt_client) return;
+    char topic_set[128];
+    snprintf(topic_set, sizeof(topic_set), "%s/set", device_topic_base);
+    esp_mqtt_client_subscribe(mqtt_client, topic_set, 1);
+}
 
 static void publish_state(void) {
     if (!mqtt_client || !device_topic_base[0] || !publish_mutex) return;
@@ -104,12 +115,13 @@ void process_state_json(const char *json_payload) {
     cJSON *ota_item = cJSON_GetObjectItem(root, "ota");
     if (ota_item && cJSON_IsTrue(ota_item)) {
         ESP_LOGI(TAG, "OTA requested via JSON payload");
-        blink_delay = 175; // faster blink to indicate OTA mode
         start_http_ota();
     }
 
     cJSON *mode_item = cJSON_GetObjectItem(root, "mode");
-    if (mode_item && cJSON_IsString(mode_item)) {
+    if (mode_item && cJSON_IsString(mode_item) && !relays_mode_valid(mode_item->valuestring)) {
+        ESP_LOGW(TAG, "Ignoring unknown mode '%s'", mode_item->valuestring);
+    } else if (mode_item && cJSON_IsString(mode_item)) {
         strncpy(cfg.mode, mode_item->valuestring, sizeof(cfg.mode) - 1);
         cfg.mode[sizeof(cfg.mode) - 1] = '\0';
         changed = true;
@@ -136,11 +148,16 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     switch (event->event_id) {
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG, "MQTT Connected");
-            if (device_topic_base[0]) {
-                char topic_set[128];
-                snprintf(topic_set, sizeof(topic_set), "%s/set", device_topic_base);
-                esp_mqtt_client_subscribe(mqtt_client, topic_set, 1);
-                publish_state();
+            supervisor_mqtt_connected(true);
+            mqtt_probe(); // Also makes the initial subscription
+            publish_state();
+            break;
+
+        case MQTT_EVENT_SUBSCRIBED:
+            if (event->error_handle && event->error_handle->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED) {
+                ESP_LOGE(TAG, "MQTT subscription refused");
+            } else {
+                supervisor_probe_ack();
             }
             break;
 
@@ -164,6 +181,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGI(TAG, "MQTT Disconnected");
+            supervisor_mqtt_connected(false);
             break;
 
         default:
@@ -191,6 +209,9 @@ void mqtt_start(const char *url, const char *device_name) {
 
     esp_mqtt_client_config_t mqtt_cfg = {};
     mqtt_cfg.broker.address.uri = full_uri;
+    // Notice and replace a dead connection before the supervisor has to step in
+    mqtt_cfg.session.keepalive = 30;
+    mqtt_cfg.network.reconnect_timeout_ms = 5000;
 
     if (!publish_mutex) publish_mutex = xSemaphoreCreateMutex();
 

@@ -1,4 +1,5 @@
 #include "ota_http.h"
+#include <atomic>
 #include "esp_log.h"
 #include "esp_https_ota.h"
 #include "esp_ota_ops.h"
@@ -76,6 +77,12 @@ static esp_err_t _http_event_handler(esp_http_client_event_t *evt) {
     return ESP_OK;
 }
 
+static std::atomic<bool> in_progress{false};
+
+bool ota_in_progress(void) {
+    return in_progress;
+}
+
 static void ota_task(void *pvParameter) {
     const char *url_str = "http://files.mailed.me.uk/public/freehouse/CH4/esp32c6/ch-4.bin";
     ESP_LOGI(TAG, "Starting HTTP OTA from: %s", url_str);
@@ -89,6 +96,7 @@ static void ota_task(void *pvParameter) {
     esp_ota_handle_t update_handle = 0;
     if (esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle) != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_begin failed");
+        in_progress = false;
         vTaskDelete(NULL);
         return;
     }
@@ -108,9 +116,14 @@ static void ota_task(void *pvParameter) {
     esp_http_client_cleanup(client);
     
     // Cleanup if failure
+    in_progress = false;
     vTaskDelete(NULL);
 }
 
 void start_http_ota(void) {
-    xTaskCreate(&ota_task, "ota_task", 8192, NULL, 5, NULL);
+    if (in_progress.exchange(true)) {
+        ESP_LOGW(TAG, "OTA already in progress");
+        return;
+    }
+    if (xTaskCreate(&ota_task, "ota_task", 8192, NULL, 5, NULL) != pdPASS) in_progress = false;
 }

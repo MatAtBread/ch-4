@@ -21,11 +21,13 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_mac.h"
-#include "esp_timer.h"
 
 #include "board.h"
 #include "config.h"
+#include "fault_log.h"
+#include "ota_http.h"
 #include "relays.h"
+#include "supervisor.h"
 #include "mqtt.h"
 #include "web.h"
 
@@ -34,8 +36,6 @@
 #endif
 
 const char *TAG = "CH-4";
-
-int blink_delay = 5000;
 
 /* ── LED ────────────────────────────────────────────────────────────────── */
 #define BLINK_GPIO CONFIG_BLINK_GPIO
@@ -46,6 +46,28 @@ static void blink_led(int state) {
 static void configure_led(void) {
     gpio_reset_pin(BLINK_GPIO);
     gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT);
+}
+
+static volatile bool portal_active = false;
+
+/* LED status:
+ *   Updating    rapid, slightly uneven blinking
+ *   Portal      rapid, even blinking
+ *   Fault       double blink every second (boiler paused, trying to connect)
+ *   Normal      one blink every 5 seconds
+ */
+static void led_task(void *arg) {
+    while (1) {
+        bool updating = ota_in_progress();
+        bool fault = !updating && !portal_active && supervisor_is_fault();
+        for (int i = 0; i < (fault ? 2 : 1); i++) {
+            if (i) vTaskDelay(pdMS_TO_TICKS(125));
+            blink_led(1);
+            vTaskDelay(pdMS_TO_TICKS(125));
+            blink_led(0);
+        }
+        vTaskDelay(pdMS_TO_TICKS(updating ? 175 : portal_active ? 125 : fault ? 1000 : 5000));
+    }
 }
 
 /* ── NVS ─────────────────────────────────────────────────────────────────── */
@@ -62,38 +84,17 @@ static void nvs_init(void) {
 /* ── WiFi STA ───────────────────────────────────────────────────────────── */
 static EventGroupHandle_t wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
-#define WIFI_FAIL_BIT      BIT1
 
 // At boot, keep trying for 5 minutes before falling back to the captive portal.
-// Once connected, retry indefinitely: the fallback only applies at boot, as nothing
-// waits on WIFI_FAIL_BIT afterwards.
-static int64_t wifi_fail_start_us = 0;
-#define WIFI_RETRY_TIMEOUT_US (5LL * 60 * 1000 * 1000)
+// After that, the supervisor keeps us connected.
+#define WIFI_BOOT_TIMEOUT_MS (5 * 60 * 1000)
 
-static esp_event_handler_instance_t wifi_handler_inst;
 static esp_event_handler_instance_t ip_handler_inst;
 
-static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) {
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        int64_t now = esp_timer_get_time();
-        if (wifi_fail_start_us == 0) wifi_fail_start_us = now;
-        bool was_connected = (xEventGroupGetBits(wifi_event_group) & WIFI_CONNECTED_BIT) != 0;
-        if (was_connected || now - wifi_fail_start_us < WIFI_RETRY_TIMEOUT_US) {
-            esp_wifi_connect();
-            ESP_LOGI(TAG, "retry to connect to the AP");
-        } else {
-            wifi_fail_start_us = 0;
-            xEventGroupSetBits(wifi_event_group, WIFI_FAIL_BIT);
-            ESP_LOGW(TAG, "WiFi failed after 5 min, falling back to captive portal");
-        }
-    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
-        ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
-        wifi_fail_start_us = 0;
-        xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
-    }
+static void got_ip_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) {
+    ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
+    ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
+    xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
 }
 
 static bool connect_sta(ch4_config_t *cfg) {
@@ -123,8 +124,7 @@ static bool connect_sta(ch4_config_t *cfg) {
     wifi_init_config_t wifi_init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(dev_wifi_init(&wifi_init));
 
-    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &wifi_handler_inst);
-    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, &ip_handler_inst);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip_handler, NULL, &ip_handler_inst);
 
     wifi_config_t wifi_config = {
         .sta = {
@@ -139,8 +139,10 @@ static bool connect_sta(ch4_config_t *cfg) {
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    EventBits_t bits = xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                                           pdFALSE, pdFALSE, portMAX_DELAY);
+    supervisor_sta_started(); // Makes the connection
+
+    EventBits_t bits = xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT,
+                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(WIFI_BOOT_TIMEOUT_MS));
     return (bits & WIFI_CONNECTED_BIT) != 0;
 }
 
@@ -148,19 +150,22 @@ static bool connect_sta(ch4_config_t *cfg) {
 void app_main(void) {
     ESP_LOGI(TAG, "CH-4 relay controller starting");
 
+    relays_init(); // First, as this is what pauses the boiler
     nvs_init();
     configure_led();
-    relays_init();
+    fault_log_init();
+    xTaskCreate(led_task, "led", 2048, NULL, 1, NULL);
 
     ch4_config_t cfg;
     bool has_config = config_load(&cfg);
 
-    // Always apply loaded (or default) relays state to GPIO immediately on boot
+    // Always apply loaded (or default) relays state to GPIO immediately on boot. The
+    // boiler stays paused until the supervisor finds that we're being managed.
     relays_apply(cfg.mode, cfg.pause);
 
     if (!has_config) {
         ESP_LOGW(TAG, "Missing configuration, falling back to Captive Portal");
-        blink_delay = 125;
+        portal_active = true;
 
         ESP_ERROR_CHECK(esp_netif_init());
         ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -169,32 +174,24 @@ void app_main(void) {
 
     } else {
         ESP_LOGI(TAG, "Config loaded. Connecting to %s", cfg.ssid);
+        supervisor_start();
         if (connect_sta(&cfg)) {
             ESP_LOGI(TAG, "Starting MQTT and background web interface");
             // Start background config so we can still change it without wiping
             web_config_start();
             mqtt_start(cfg.mqtt_url, cfg.device_name[0] ? cfg.device_name : "CH4");
-            blink_delay = 5000;
         } else {
             ESP_LOGW(TAG, "STA connection failed, falling back to Captive Portal");
-            blink_delay = 125;
-            // Teardown STA and boot soft AP. Unregister our STA handlers first: the
-            // portal's scans briefly enable STA, and STA_START would trigger connects.
-            esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler_inst);
+            portal_active = true;
+            // Teardown STA and boot soft AP
+            supervisor_stop_sta();
             esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler_inst);
             esp_wifi_stop();
             esp_wifi_deinit();
 
             // Watch for the configured AP returning, and restart to reconnect when it does
             captive_portal_start(cfg.ssid);
+            supervisor_portal_started();
         }
-    }
-
-    /* Main loop – heartbeat */
-    while (1) {
-        blink_led(1);
-        vTaskDelay(pdMS_TO_TICKS(125));
-        blink_led(0);
-        vTaskDelay(pdMS_TO_TICKS(blink_delay));
     }
 }

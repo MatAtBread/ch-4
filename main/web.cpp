@@ -2,6 +2,10 @@
 #include "config.h"
 #include "mqtt.h"
 #include "ota_http.h"
+#include "fault_log.h"
+#include "supervisor.h"
+#include "esp_system.h"
+#include "esp_wifi.h"
 #include "wifi-captiveportal.h"
 #include "cJSON.h"
 #include "esp_log.h"
@@ -37,6 +41,95 @@ static void unencode(char *buf, const char *src, int size) {
         }
     }
     *buf = 0;
+}
+
+static const char *wifiReason(uint8_t reason) {
+    switch (reason) {
+        case WIFI_REASON_AUTH_EXPIRE: return "authentication expired";
+        case WIFI_REASON_AUTH_LEAVE: return "deauthenticated by AP";
+        case WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY: return "inactivity";
+        case WIFI_REASON_ASSOC_TOOMANY: return "AP is full";
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT: return "4-way handshake timeout";
+        case WIFI_REASON_BEACON_TIMEOUT: return "lost AP signal";
+        case WIFI_REASON_NO_AP_FOUND: return "AP not found";
+        case WIFI_REASON_AUTH_FAIL: return "authentication failed";
+        case WIFI_REASON_ASSOC_FAIL: return "association failed";
+        case WIFI_REASON_HANDSHAKE_TIMEOUT: return "handshake timeout";
+        case WIFI_REASON_CONNECTION_FAIL: return "connection failed";
+        default: return nullptr;
+    }
+}
+
+static const char *resetReason(uint8_t reason) {
+    switch (reason) {
+        case ESP_RST_PANIC: return "crash";
+        case ESP_RST_INT_WDT: return "interrupt watchdog";
+        case ESP_RST_TASK_WDT: return "task watchdog";
+        case ESP_RST_WDT: return "watchdog";
+        case ESP_RST_BROWNOUT: return "low supply voltage";
+        case ESP_RST_PWR_GLITCH: return "supply glitch";
+        case ESP_RST_CPU_LOCKUP: return "CPU lockup";
+        default: return "unknown";
+    }
+}
+
+static std::string duration(int64_t s) {
+    if (s < 0) s = 0;
+    char buf[32];
+    if (s < 60) snprintf(buf, sizeof(buf), "%ds", (int)s);
+    else if (s < 3600) snprintf(buf, sizeof(buf), "%dm %ds", (int)(s / 60), (int)(s % 60));
+    else if (s < 86400) snprintf(buf, sizeof(buf), "%dh %dm", (int)(s / 3600), (int)(s % 3600 / 60));
+    else snprintf(buf, sizeof(buf), "%dd %dh", (int)(s / 86400), (int)(s % 86400 / 3600));
+    return buf;
+}
+
+static void faultLogHtml(std::stringstream &html) {
+    static fault_entry_t faults[FAULT_LOG_SIZE]; // Static to save stack: there's only one HTTP task
+    int n = fault_log_read(faults, FAULT_LOG_SIZE);
+    int64_t now = fault_log_now_s();
+
+    html << "<h2>Status</h2>\n<p>"
+         << (supervisor_is_fault()
+             ? "<b>Not connected to MQTT: the boiler is paused until the connection is restored</b>"
+             : "Connected to MQTT")
+         << "</p>\n<h3>Recent faults</h3>\n";
+
+    if (n == 0) {
+        html << "<p>None";
+    } else {
+        // We don't know the time of day, so the browser works it out from the age
+        html << "<table class='faults'>\n<tr><th>Time</th><th>Fault</th><th>Duration</th><th>Recovery attempts</th></tr>\n";
+        for (int i = 0; i < n; i++) {
+            const fault_entry_t &f = faults[i];
+            int64_t age = now > f.start_s ? now - f.start_s : 0;
+            html << "<tr><td class='age' data-age='" << std::to_string(age) << "'>" << duration(age) << " ago</td><td>";
+            switch (f.kind) {
+                case FAULT_NO_WIFI: html << "No WiFi connection"; break;
+                case FAULT_NO_IP: html << "WiFi connected, but no IP address"; break;
+                case FAULT_MQTT_DISCONNECTED: html << "Unable to connect to MQTT"; break;
+                case FAULT_MQTT_NO_REPLY: html << "MQTT connected, but not answering"; break;
+                case FAULT_RESET: html << "Unexpected restart: " << resetReason(f.reset_reason); break;
+                default: html << "Unknown"; break;
+            }
+            if (f.wifi_reason) {
+                const char *reason = wifiReason(f.wifi_reason);
+                html << " (";
+                if (reason) html << reason << ", ";
+                html << "reason " << std::to_string(f.wifi_reason) << ", " << std::to_string(f.wifi_rssi) << " dBm)";
+            }
+            html << "</td><td>";
+            if (f.kind != FAULT_RESET) html << (f.end_s ? duration(f.end_s - f.start_s) : "Ongoing");
+            html << "</td><td>";
+            if (f.radio_restarts) html << "WiFi restarted x" << std::to_string(f.radio_restarts) << " ";
+            if (f.power_downs) html << "Powered down x" << std::to_string(f.power_downs);
+            html << "</td></tr>\n";
+        }
+        html << "</table>\n<p>";
+    }
+    html << " (since mains power was applied " << duration(now) << " ago)</p>\n"
+         << "<script>document.querySelectorAll('.age').forEach(function(e) {"
+            " e.title = e.textContent;"
+            " e.textContent = new Date(Date.now() - e.dataset.age * 1000).toLocaleString(); });</script>\n";
 }
 
 class Ch4ConfigPortal : public HttpGetHandler {
@@ -114,7 +207,7 @@ public:
             "<meta charset=\"UTF-8\">\n"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
             "<title>FreeHouse CH-4 Config</title>\n"
-            "<style>* { font-family: sans-serif; } button { display: block; margin: 0.5em; }</style>\n"
+            "<style>* { font-family: sans-serif; } button { display: block; margin: 0.5em; } .faults td, .faults th { text-align: left; padding: 0.2em 1em 0.2em 0; vertical-align: top; }</style>\n"
             "<script>\n"
             MULTILINE_STRING(
                 function processMessage(e, k, v) {
@@ -207,8 +300,11 @@ public:
             "\n</script>\n"
             "</head>\n"
             "<body>\n"
-            "<h1>FreeHouse CH-4 Relay</h1>\n"
+            "<h1>FreeHouse CH-4 Relay</h1>\n";
 
+        faultLogHtml(html);
+
+        html <<
             "<h2>Relay Control</h2>\n"
             "<input name='mode' onclick='processMessage(this, \"mode\", \"on\")' type='radio' " << (strcmp(current_cfg.mode, "on") == 0 ? "checked" : "") << "/> ON<br>\n"
             "<input name='mode' onclick='processMessage(this, \"mode\", \"clock\")' type='radio' " << (strcmp(current_cfg.mode, "clock") == 0 ? "checked" : "") << "/> CLOCK<br>\n"
