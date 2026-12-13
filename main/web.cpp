@@ -7,6 +7,7 @@
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "wifi-captiveportal.h"
+#include "portal_style.h"
 #include "cJSON.h"
 #include "esp_log.h"
 #include <sstream>
@@ -96,17 +97,17 @@ static void faultLogHtml(std::stringstream &html) {
     int n = fault_log_read(faults, FAULT_LOG_SIZE);
     int64_t now = fault_log_now_s();
 
-    html << "<h2>Status</h2>\n<p>"
+    html << "<section><h2>Status</h2>\n"
          << (supervisor_is_fault()
-             ? "<b>Not connected to MQTT: the boiler is paused until the connection is restored</b>"
-             : "Connected to MQTT")
+             ? "<p class='status bad'>Not connected to MQTT: the boiler is paused until the connection is restored"
+             : "<p class='status ok'>Connected to MQTT")
          << "</p>\n<h3>Recent faults</h3>\n";
 
     if (n == 0) {
-        html << "<p>None";
+        html << "None\n";
     } else {
         // We don't know the time of day, so the browser works it out from the age
-        html << "<table class='faults'>\n<tr><th>Time</th><th>Fault</th><th>Duration</th><th>Recovery attempts</th></tr>\n";
+        html << "<table class='stack'>\n<tr><th>Time</th><th>Fault</th><th>Duration</th><th>Recovery attempts</th></tr>\n";
         for (int i = 0; i < n; i++) {
             const fault_entry_t &f = faults[i];
             int64_t age = now > f.start_s ? now - f.start_s : 0;
@@ -121,16 +122,16 @@ static void faultLogHtml(std::stringstream &html) {
             }
             if (f.wifi_first.rssi) html << "<br>First WiFi error: " << wifiError(f.wifi_first);
             if (f.wifi_last.rssi && f.wifi_last.reason != f.wifi_first.reason) html << "<br>Then: " << wifiError(f.wifi_last);
-            html << "</td><td>";
+            html << "</td><td data-label='Duration'>";
             if (f.kind != FAULT_RESET) html << (f.end_s ? duration(f.end_s - f.start_s) : "Ongoing");
-            html << "</td><td>";
+            html << "</td><td data-label='Recovery'>";
             if (f.radio_restarts) html << "WiFi restarted x" << std::to_string(f.radio_restarts) << " ";
             if (f.power_downs) html << "Powered down x" << std::to_string(f.power_downs);
             html << "</td></tr>\n";
         }
-        html << "</table>\n<p>";
+        html << "</table>\n";
     }
-    html << " (since mains power was applied " << duration(now) << " ago)</p>\n"
+    html << "<p class='note'>History since mains power was applied, " << duration(now) << " ago</p></section>\n"
          << "<script>document.querySelectorAll('.age').forEach(function(e) {"
             " e.title = e.textContent;"
             " e.textContent = new Date(Date.now() - e.dataset.age * 1000).toLocaleString(); });</script>\n";
@@ -211,7 +212,7 @@ public:
             "<meta charset=\"UTF-8\">\n"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
             "<title>FreeHouse CH-4 Config</title>\n"
-            "<style>* { font-family: sans-serif; } button { display: block; margin: 0.5em; } .faults td, .faults th { text-align: left; padding: 0.2em 1em 0.2em 0; vertical-align: top; }</style>\n"
+            << PORTAL_STYLE <<
             "<script>\n"
             MULTILINE_STRING(
                 function processMessage(e, k, v) {
@@ -309,26 +310,24 @@ public:
         faultLogHtml(html);
 
         html <<
-            "<h2>Relay Control</h2>\n"
-            "<input name='mode' onclick='processMessage(this, \"mode\", \"on\")' type='radio' " << (strcmp(current_cfg.mode, "on") == 0 ? "checked" : "") << "/> ON<br>\n"
-            "<input name='mode' onclick='processMessage(this, \"mode\", \"clock\")' type='radio' " << (strcmp(current_cfg.mode, "clock") == 0 ? "checked" : "") << "/> CLOCK<br>\n"
-            "<input name='mode' onclick='processMessage(this, \"mode\", \"off\")' type='radio' " << (strcmp(current_cfg.mode, "off") == 0 ? "checked" : "") << "/> OFF<br>\n"
-            "<br>\n"
-            "<input name='pause' onchange='processMessage(this, \"pause\", this.checked)' type='checkbox' " << (current_cfg.pause ? "checked" : "") << "/> Pause<br>\n"
+            "<section><h2>Relay Control</h2>\n"
+            "<label><input name='mode' onclick='processMessage(this, \"mode\", \"on\")' type='radio' " << (strcmp(current_cfg.mode, "on") == 0 ? "checked" : "") << ">On</label>\n"
+            "<label><input name='mode' onclick='processMessage(this, \"mode\", \"clock\")' type='radio' " << (strcmp(current_cfg.mode, "clock") == 0 ? "checked" : "") << ">Clock</label>\n"
+            "<label><input name='mode' onclick='processMessage(this, \"mode\", \"off\")' type='radio' " << (strcmp(current_cfg.mode, "off") == 0 ? "checked" : "") << ">Off</label>\n"
+            "<hr style='border:0;border-top:1px solid var(--line)'>\n"
+            "<label><input name='pause' onchange='processMessage(this, \"pause\", this.checked)' type='checkbox' " << (current_cfg.pause ? "checked" : "") << ">Pause</label></section>\n"
 
-            "<h2>Networking Config</h2>"
-            "<table>\n"
-            "<tr><td>WiFi SSID</td><td><input id='ssid' value=\"" << current_cfg.ssid << "\"><button id='scan_btn' onclick='scanWifi()' style='display:inline;margin:0 0 0 0.5em'>Scan</button></td></tr>\n"
-            "<tr><td>WiFi Password</td><td><input id='pwd' value=\"" << current_cfg.wifi_pwd << "\"></td></tr>\n"
-            "<tr><td>MQTT URL</td><td><input id='mqtt' value=\"" << current_cfg.mqtt_url << "\"></td></tr>\n"
-            "<tr><td>Device Name</td><td><input id='device_name' value=\"" << current_cfg.device_name << "\"></td></tr>\n"
-            "</table>\n"
-            "<button onclick='sendConfig()'>Save Network Config</button>\n"
+            "<section class='net'><h2>Networking Config</h2>\n"
+            "<div class='row'><label>WiFi SSID<input id='ssid' value=\"" << current_cfg.ssid << "\"></label><button id='scan_btn' onclick='scanWifi()'>Scan</button></div>\n"
+            "<label>WiFi Password<input id='pwd' value=\"" << current_cfg.wifi_pwd << "\"></label>\n"
+            "<label>MQTT URL<input id='mqtt' value=\"" << current_cfg.mqtt_url << "\"></label>\n"
+            "<label>Device Name<input id='device_name' value=\"" << current_cfg.device_name << "\"></label>\n"
+            "<button onclick='sendConfig()'>Save Network Config</button></section>\n"
 
-            "<h2>Actions</h2>\n"
-            "<button id='ota_btn' onclick='trigger_ota(this)'>Trigger HTTP OTA Update</button>\n"
-            << versionDetail <<
+            "<section><h2>Actions</h2>\n"
             "<button onclick='window.location.href = \"/close\"'>Restart / Apply WiFi</button>\n"
+            "<button id='ota_btn' onclick='trigger_ota(this)'>Trigger HTTP OTA Update</button>\n"
+            "<p class='note'>Version " << versionDetail << "</p></section>\n"
             "</body></html>";
 
         httpd_resp_send(req, html.str().c_str(), HTTPD_RESP_USE_STRLEN);
